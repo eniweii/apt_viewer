@@ -50,7 +50,7 @@ for arg in args:
         if ins.mnemonic == "call" and ins.op_str.startswith("0x"):
             note = "  ; " + names.get(int(ins.op_str, 16), "")
         else:
-            for tok in ins.op_str.replace(",", " ").split():
+            for tok in ins.op_str.replace(",", " ").replace("[", " ").replace("]", " ").split():
                 if tok.startswith("0x") and len(tok) > 6 and ins.mnemonic in ("push", "mov"):
                     s = text_at(int(tok, 16))
                     note = '  ; "%s"' % s if s else note

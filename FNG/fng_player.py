@@ -2,7 +2,7 @@
 """
 fng_player.py
 
-Window tool for the Carbon FrontEnd (FNG) files. Pick a game folder: it reads every .bun / .fng
+Window tool for the Carbon and Undercover FrontEnd (FNG) files. Pick a game folder: it reads every .bun / .fng
 file in it and lists the FNGs found. Nothing is extracted to disk.
 Step 2: select an FNG to see its parsed package (resources, objects, scripts, message responses).
 "Parse all" parses every listed FNG and shows the result in the Parse column.
@@ -49,7 +49,7 @@ Step 6: text objects show their real text from the language files (English_Globa
 "Check all" draws every listed FNG and all its scripts and reports what is missing (textures, fonts) and what
 fails, with a report you can copy. "Save frame" in the Player tab writes the current picture as a PNG.
 Screen (4:3 / 16:9) and Resolution (480p to 1440p) set the size the screen is drawn and saved at: positions, sizes
-and text are laid out for that size (480 lines = 1x), not enlarged afterwards. Zoom only changes what is shown.
+and text are laid out for that size (Carbon: 480 lines = 1x, Undercover: 720 lines = 1x), not enlarged afterwards. Zoom only changes what is shown.
 Not done: message responses (menu logic), movies, effects.
 
 Usage: python fng_player.py [folder]
@@ -63,6 +63,9 @@ import time
 import traceback
 import tkinter as tk
 from tkinter import filedialog, ttk
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "common"))
+import layer_panel
 
 import fng_bun
 import fng_font
@@ -146,6 +149,13 @@ class PlayerResolver(fng_render.Resolver):
     def icon(self, name):
         return self.app.icon_image(name)
 
+    def lines(self):
+        """Undercover's texture packs are version 9, Carbon's 8 and lower."""
+        kinds = self.app.textures.pack_kinds if self.app.textures is not None else {}
+        undercover = any(version == 9 for version, _kind in kinds)
+        return fng_render.LOGICAL_HEIGHT_UNDERCOVER if undercover else fng_render.LOGICAL_HEIGHT
+
+
 LIST_COLUMNS = (
     # id, heading, width, anchor
     ("name", "Name", 190, "w"),
@@ -173,7 +183,7 @@ def fmt(value):
 class FngPlayer(tk.Tk):
     def __init__(self, folder=None):
         super().__init__()
-        self.title("Carbon FNG player")
+        self.title("FNG player")
         self.geometry("1300x700")
 
         self.entries = []
@@ -334,6 +344,8 @@ class FngPlayer(tk.Tk):
         resolution.pack(side="left")
         resolution.bind("<<ComboboxSelected>>", lambda _e: self._mark_dirty())
         ttk.Button(bar, text="Save frame", command=self.save_frame).pack(side="left", padx=(8, 0))
+        self.layers_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bar, text="Layers", variable=self.layers_var, command=self.on_layers_toggle).pack(side="left", padx=(8, 0))
         ttk.Label(bar, text="Zoom").pack(side="left", padx=(8, 2))
         self.zoom_var = tk.StringVar(value="Fit")
         zoom = ttk.Combobox(bar, textvariable=self.zoom_var, values=["Fit", "1x", "2x"], state="readonly", width=5)
@@ -371,6 +383,10 @@ class FngPlayer(tk.Tk):
         self.player_info.pack(fill="x", padx=4, pady=2)
         self.selection_label = ttk.Label(bottom, text="Click an object to inspect it, right click for actions.", anchor="w")
         self.selection_label.pack(fill="x", padx=4)
+        self.layers = layer_panel.LayerPanel(parent, self._layers_changed, self._layer_picked, self._layer_picture)
+        self.layers.configure(width=430)
+        self.layers.pack_propagate(False)
+        self.papers = {}                                # size -> the checkerboard under one object
         self.player_label = ttk.Label(parent, anchor="center")
         self.player_label.pack(fill="both", expand=True)
         self.player_label.bind("<Motion>", self.on_player_motion)
@@ -381,6 +397,68 @@ class FngPlayer(tk.Tk):
         self.player_label.bind("<Button-3>", self.on_player_right_click)
         self.player_label.bind("<Button-2>", self.on_player_right_click)
         self.message_map = {}
+
+    # ---- the Layers list
+
+    def on_layers_toggle(self):
+        if self.layers_var.get():
+            self.layers.pack(side="right", fill="y", before=self.player_label, padx=(4, 0))
+            self.fill_layers()
+        else:
+            self.layers.pack_forget()
+            if self.scene is not None:
+                self.scene.only = self.scene.upto = None        # what is left out by a dot stays: it is also in the right click menu
+        self._mark_dirty()
+
+    def _layers_changed(self):
+        if self.scene is not None:
+            self.scene.hidden = set(self.layers.hidden)
+            self.scene.only, self.scene.upto = self.layers.only, self.layers.upto
+        self._mark_dirty()
+
+    def _layer_picked(self, guid):
+        node = self.scene.nodes.get(guid) if self.scene is not None else None
+        if node is not None:
+            self.select_node(node)
+
+    def _layer_picture(self, guid):
+        node = self.scene.nodes.get(guid) if self.scene is not None else None
+        if node is None or not self.scene.draw_order:
+            return None
+        size = self.canvas_size()
+        paper = self.papers.get(size) or self.papers.setdefault(size, layer_panel.checkerboard(size))
+        img, box = self.scene.picture_of(node, paper)
+        return layer_panel.cropped(img, box) if img is not None else None
+
+    def fill_layers(self):
+        """The list from the scene as it was drawn last."""
+        scene = self.scene
+        if scene is None:
+            return
+        self.layers.hidden = set(scene.hidden)
+        rows = []
+
+        def add(nodes, parent):
+            top = -1.0                                          # a group is listed where its topmost object is
+            for i, node in enumerate(nodes):
+                obj, order = node.obj, scene.draw_order.get(node)
+                group = bool(node.children)
+                drawn = node in scene._visible_nodes and (group or order is not None) and (scene.only is None or scene._belongs(obj, scene.only)) \
+                    and (scene.upto is None or order is None or order <= scene.upto)
+                if obj.type_name == "String":
+                    detail = (self.string_for(obj) or obj.text.get("value") or obj.text.get("label") or "").replace(chr(10), " ")[:60]
+                else:
+                    detail = obj.resource.name if obj.resource is not None and not group and obj.type_name != "Group" else ""
+                name = obj.name or scene.pkg.hash_names.get(obj.name_hash) or fng_parse.HASH_NAMES.get(obj.name_hash) or f"0x{obj.name_hash:08X}"
+                row = dict(key=obj.guid, parent=parent, place=order if order is not None else -i / 10000, name=name, kind=obj.type_name,
+                           detail=detail, order=order, drawn=drawn, mask=False)
+                rows.append(row)
+                if group:
+                    row["place"] = add(node.children, obj.guid)
+                top = max(top, row["place"])
+            return top
+        add(scene.roots, None)
+        self.layers.fill(rows)
 
     # ---- player
 
@@ -401,6 +479,7 @@ class FngPlayer(tk.Tk):
         self.play_button.config(text="Pause")
         self.last_tick = time.perf_counter()
         self.selected_node = None
+        self.layers.reset()
         self.hover_info = ""
         self.selection_label.config(text="Click an object to inspect it, right click for actions.")
         self.message_map = dict(self.scene.message_names())
@@ -533,6 +612,8 @@ class FngPlayer(tk.Tk):
 
     def select_node(self, node, note=""):
         self.selected_node = node
+        if self.layers_var.get():
+            self.layers.select(node.obj.guid if node is not None else None)
         if node is None:
             self.selection_label.config(text="Click an object to inspect it, right click for actions.")
         else:
@@ -808,7 +889,7 @@ class FngPlayer(tk.Tk):
         out = []
         for key in obj.textures:
             tex = None
-            if key is not None and self.textures is not None:
+            if key and self.textures is not None:            # 0 = no texture (it is also the index of the "(Multi-Textured Image)" resource)
                 tex = self.textures.by_key.get(key)
                 if tex is None and pkg is not None and key < len(pkg.resources):
                     tex = self.texture_of(pkg.resources[key])
@@ -894,6 +975,8 @@ class FngPlayer(tk.Tk):
         label_size = (self.player_label.winfo_width(), self.player_label.winfo_height()) if zoom == "Fit" else None
         key = (id(self.scene), self.scene.frame_id, width, height, zoom, label_size,
                self.selected_node.obj.guid if self.selected_node is not None else None, self.scene.focus_guid)
+        if self.layers_var.get() and (key != self._draw_key or not self.playing) and (self.layers.due() or not self.playing):
+            self.fill_layers()
         if key == self._draw_key and self.player_photo is not None:
             self._update_info(width, height)            # the picture is the same as on the screen
             return
@@ -914,10 +997,14 @@ class FngPlayer(tk.Tk):
             scale = max(0.2, fit)
         else:
             scale = float(zoom[:-1])
+        frame = frame.convert("RGB")                    # the frame is opaque: without its alpha it is resized twice as fast
         if abs(scale - 1) > 0.01:
             frame = frame.resize((int(width * scale), int(height * scale)), Image.NEAREST if scale >= 1 else Image.BILINEAR)
-        self.player_photo = ImageTk.PhotoImage(frame)
-        self.player_label.config(image=self.player_photo)
+        if self.player_photo is not None and (self.player_photo.width(), self.player_photo.height()) == frame.size and self.player_label.cget("image"):
+            self.player_photo.paste(frame)              # same size: the picture on the screen is filled again, no new one
+        else:
+            self.player_photo = ImageTk.PhotoImage(frame)
+            self.player_label.config(image=self.player_photo)
         self._update_info(width, height)
 
     def _update_info(self, width, height):

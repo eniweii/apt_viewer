@@ -9,7 +9,8 @@ textures and a readback to a Pillow image at the end of each frame, so apt_view.
   Readback  the finished frame is copied back to a Pillow image for the Tk window (one copy per frame)
   Fast images is not used here: its tricks (premultiplied textures, tinted copies) are for the CPU raster path
 Needs:  pip install skia-python glfw   and a working OpenGL driver. A hidden window gives the GL context; nothing is shown.
-Choose it with --renderer skia-gpu (or "skia-gpu" in the launcher). "auto" never picks it.
+"auto" picks it when it starts. The picture is the one of the CPU renderer but for the edges of clipped shapes (at most 0.08 % of the pixels of a
+screen differ by more than 8 of 255); choose --renderer skia for the CPU.
 """
 import numpy as np
 import skia
@@ -91,10 +92,15 @@ class SkiaGpuRenderer(apt_render_skia.SkiaRenderer):
         r, g, b, _a = argb(bg) if bg is not None else (0.2, 0.2, 0.2, 1.0)
         surface = self._gpu_surface
         surface.getCanvas().clear(skia.ColorSetARGB(255, int(r * 255), int(g * 255), int(b * 255)))
+        if self.paper is not None:
+            surface.getCanvas().drawImage(self._sk(self.paper), 0, 0)
         return surface, Layer(surface.getCanvas(), w, h), sx, sy
 
     def _to_pil(self, surface):
         self._current()
         self._ctx.flushAndSubmit()
-        arr = surface.makeImageSnapshot().toarray(colorType=RGBA, alphaType=UNPREMUL)
+        w, h = self._gpu_size
+        arr = np.empty((h, w, 4), np.uint8)                     # the frame is opaque: premultiplied is the same, and costs no division
+        if not surface.readPixels(skia.ImageInfo.Make(w, h, RGBA, skia.AlphaType.kPremul_AlphaType), arr, 4 * w, 0, 0):
+            arr = surface.makeImageSnapshot().toarray(colorType=RGBA, alphaType=UNPREMUL)
         return Image.fromarray(arr, "RGBA")

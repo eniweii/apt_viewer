@@ -59,7 +59,7 @@ check("Input on: Down reaches the game", count("EventTranslator.OnPadDown()") + 
 check("a key with no meaning is ignored", not app.keys_held and app.on_key_down(key("Shift_L")) is None and not app.keys_held)
 ev = types.SimpleNamespace(x=300, y=200, delta=120)
 x, y = app.stage_xy(ev)
-_w, _h, sx, sy = apt_render.output_geometry(app.movie, 1.0, app.output_size())
+_w, _h, sx, sy = apt_render.output_geometry(app.rt.stage, 1.0, app.output_size())
 check("canvas pixel -> movie coordinates -> canvas pixel", abs(x * sx * app.scale - app.canvas.canvasx(300)) < 1e-6)
 app.canvas.event_generate("<Motion>", x=300, y=200)
 app.canvas.event_generate("<ButtonPress-1>", x=300, y=200)

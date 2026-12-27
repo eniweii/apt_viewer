@@ -68,7 +68,7 @@ r._object(None, None, {"mc": mc_outer}, None, None, [], 0, 0)
 check("the binding reaches children, a NaN binding is ignored, and it ends with the clip", seen == [123, 123, 123] and r.bound_hash is None)
 
 # text the scripts set replaces the initial text; a field never set keeps it
-r.res = type("R", (), {"font_for": lambda self, name: (None, None)})()
+r.res = type("R", (), {"font_for": lambda self, name, height=0: (None, None)})()
 movie = type("M", (), {"chars": {}})()
 char = {"font_id": 1, "text": "initial", "variable": "", "bounds": (0, 0, 50, 10), "height": 10, "align": 0, "wordwrap": 0, "multiline": 0, "type": "Text"}
 layer = Image.new("RGBA", (60, 20))
@@ -207,5 +207,29 @@ fake_font = type("F", (), {"line_height": 8, "_crops": {}})()
 sheet = Image.new("RGBA", (8, 8), (255, 255, 255, 255))
 left = {a: apt_font.render_text(fake_font, sheet, "x", align=a, box_width=100).getbbox()[0] for a in (0, 1, 2)}
 check("text align 0 is left, 1 is right, 2 is centre", left[0] < left[2] < left[1] and left[1] > 85)
+
+# Texts: a ^ in front marks a raw text, elsewhere it is a line break
+keep, apt_render.LOCALIZE = apt_render.LOCALIZE, lambda s: s.replace("~KEY", "text")
+check("a ^ in front is not drawn and the text stays as it is", apt_render.shown_text("^~KEY") == "~KEY")
+check("a ^ inside is a line break, ~KEY is looked up", apt_render.shown_text("~KEY^two") == "text\ntwo")
+apt_render.LOCALIZE = keep
+
+# A placeholder that is only a filled rectangle shows the bound texture, but only right in the clip that has the TextureHash
+rend = apt_render.Renderer.__new__(apt_render.Renderer)
+rend.res = type("Res", (), {"image_for_hash": staticmethod(lambda h: {"image": Image.new("RGBA", (4, 2)) if h == 7 else None})})()
+box = {"bounds": [0, 0, 40, 10], "blocks": [{"image": 0, "triangles": [1, 2]}]}
+rend.bound_hash, rend.bound_direct = 7, True
+check("the picture is stretched over the rectangle", rend._bound_plain(box)[1] == (10.0, 0.0, 0.0, 5.0, 0, 0))
+rend.bound_direct = False
+check("a rectangle deeper in the clip keeps its colour", rend._bound_plain(box) is None)
+rend.bound_hash, rend.bound_direct = 0, True
+check("without a texture it keeps its colour", rend._bound_plain(box) is None)
+
+# Fonts: a name the game does not have gets the loaded font of the nearest size
+fonts = apt_resources.Resources.__new__(apt_resources.Resources)
+fonts.fonts = {n: type("F", (), {"name": n, "nominal": s})() for n, s in (("SMALL", 32.0), ("OTHER", 32.0), ("BIG", 90.0))}
+fonts._images = {"font|" + n: "sheet" for n in fonts.fonts}
+check("an unknown font becomes the nearest size, the first one on a tie", [fonts.font_for(n, h)[0].name for n, h in (("Arial", 18), ("Arial", 80), ("big", 18))] == ["SMALL", "BIG", "BIG"])
+check("no font name and no fonts give nothing", fonts.font_for(None, 18) == (None, None))
 
 sys.exit(0 if ok else 1)

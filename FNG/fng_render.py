@@ -17,7 +17,7 @@ object or the package, IfScriptEquals / Else / EndIf). Script events post their 
 reaches them. Commands that go to another package (SwitchToPackage, PushPackage..., PopPackage) are collected
 for the window (take_navigation). Game and sound messages and button commands are only written to the log.
 A multi image is one quad: the texture of the object is the picture and the first multi image texture is a mask for it
-(its alpha, or its brightness when it has no alpha). The mask has its own uv rectangle, turned by PivotRotation, and repeats. The game's
+(its alpha, or its brightness when it has no alpha). The mask has its own uv rectangle, turned by PivotRotation. Outside its edges a texture repeats or holds its edge, as its header says. The game's
 renderer does not use the second and third texture.
 objects_at(x, y) gives the objects drawn under a point (top first), and hidden holds guids the user hid.
 Input device: scene.device is "pc" (keyboard), "console" (controller) or "both". Objects with the ConsoleOnly flag
@@ -248,8 +248,35 @@ def mask_corners(img, top_left, bottom_right, pivot_rotation):
     return out
 
 
+def tile_grid(img, first_x, first_y, nx, ny):
+    """nx * ny copies of img, starting at copy (first_x, first_y); copy (0, 0) is the texture itself. A direction in
+    which the texture does not repeat (img.info "repeat": 1 across, 2 down; both when not known) has the edge pixels
+    held instead."""
+    repeat = img.info.get("repeat", 3)
+    w, h = img.size
+    row = Image.new(img.mode, (w * nx, h))
+    for i in range(nx):
+        k = first_x + i
+        if k == 0 or repeat & 1:
+            row.paste(img, (i * w, 0))
+        else:
+            x = 0 if k < 0 else w - 1
+            row.paste(img.crop((x, 0, x + 1, h)).resize((w, h), Image.NEAREST), (i * w, 0))
+    if ny == 1 and first_y == 0:
+        return row
+    out = Image.new(img.mode, (w * nx, h * ny))
+    for j in range(ny):
+        k = first_y + j
+        if k == 0 or repeat & 2:
+            out.paste(row, (0, j * h))
+        else:
+            y = 0 if k < 0 else h - 1
+            out.paste(row.crop((0, y, row.width, y + 1)).resize((row.width, h), Image.NEAREST), (0, j * h))
+    return out
+
+
 def tile_mask(img, uv, limit=64):
-    """The mask repeats outside its texture (the game's wrap mode). Returns (image, uv) where the image is the mask
+    """The mask outside its texture (it repeats or holds its edge, see tile_grid). Returns (image, uv) where the image is the mask
     repeated over the area the uv corners reach, and uv is moved to match. Beyond `limit` repeats the mask is left as it is."""
     w, h = img.size
     xs, ys = [p[0] for p in uv], [p[1] for p in uv]
@@ -258,15 +285,12 @@ def tile_mask(img, uv, limit=64):
     nx, ny = kx1 - kx0 + 1, ky1 - ky0 + 1
     if (nx == 1 and ny == 1 and kx0 == 0 and ky0 == 0) or nx * ny > limit:
         return img, uv
-    out = Image.new("RGBA", (w * nx, h * ny), (0, 0, 0, 0))
-    for j in range(ny):
-        for i in range(nx):
-            out.paste(img, (i * w, j * h))
+    out = tile_grid(img, kx0, ky0, nx, ny)
     return out, [(x - kx0 * w, y - ky0 * h) for x, y in uv]
 
 
 def tile_image(img, uv0, uv1, limit=64):
-    """Repeat an ordinary image texture when normalized UVs leave the 0..1 range.
+    """Continue an ordinary image texture (tile_grid) when normalized UVs leave the 0..1 range.
 
     Normal UVs are unchanged. Ordinary repeat ranges preserve texel scale and negative-UV
     phase. For pathological ranges, cap the preview texture rather than allocating an
@@ -299,10 +323,7 @@ def tile_image(img, uv0, uv1, limit=64):
         if nx_out * ny_out > limit:
             nx_out = max(1, limit // ny_out)
 
-    out = Image.new(img.mode, (w * nx_out, h * ny_out))
-    for j in range(ny_out):
-        for i in range(nx_out):
-            out.paste(img, (i * w, j * h))
+    out = tile_grid(img, first_x, first_y, nx_out, ny_out)
 
     if bounded:
         # Map the full request to the capped grid. This is only for extreme UV ranges.
@@ -323,7 +344,8 @@ def mask_values(img):
     return alpha if low != high else img.convert("L")
 
 
-LOGICAL_HEIGHT = 480               # the screens are laid out for 480 lines; a taller output scales positions, sizes and text
+LOGICAL_HEIGHT = 480               # Carbon's screens are laid out for 480 lines; a taller output scales positions, sizes and text
+LOGICAL_HEIGHT_UNDERCOVER = 720    # Undercover's for 1280 x 720 (960 x 720 below 1.34:1): nfs.exe 0x73BEA0 divides every quad by it
 
 
 class Resolver:
@@ -348,6 +370,10 @@ class Resolver:
         """The text to show for a text object (from the language files), or None to use the text in the FNG."""
         return None
 
+    def lines(self):
+        """Lines the screens of the game are laid out for."""
+        return LOGICAL_HEIGHT
+
     def font_scale(self, obj):
         """Extra scale for the text of an object (1.0 unless a font was chosen by hand with a scale)."""
         return 1.0
@@ -355,6 +381,9 @@ class Resolver:
     def icon(self, name):
         """RGBA image for a $NAME$ icon inside a string, or None (the text is then shown as it is)."""
         return None
+
+
+_PAINTED = (TYPE_IMAGE, TYPE_COLORED, TYPE_SIMPLE, TYPE_MULTI, TYPE_MOVIE, TYPE_STRING)
 
 
 class Node:
@@ -397,12 +426,16 @@ class Scene:
         self._visible_nodes = set()     # nodes that can be drawn in the last render
         self._drawn_map = {}            # node -> polygon of the last render
         self._canvas_size = (640, 480)
-        self._scale = 1.0               # output pixels per logical unit of the last render (height / LOGICAL_HEIGHT)
+        self._scale = 1.0               # output pixels per logical unit of the last render (height / resolver.lines())
+        self._text_images = {}          # what a text is made of -> its picture: a text that only moves or fades is not made again
         self.revision = 0               # changes with invalidate(), part of every picture signature
         self.frame_id = 0               # changes whenever render() makes a new picture (not when it reuses one)
         self._frame_key = None
         self._frame = None
         self.hidden = set()             # guids of objects the user hid (with their children)
+        self.only = None                # guid of the one object that is drawn (with its children), None: all
+        self.upto = None                # only the first so many objects are drawn, None: all
+        self.draw_order = {}            # node -> the number it was drawn at in the last render, from 1
         self._drawn = []                # (node, polygon in canvas pixels) of the last render, back to front
         self._pending = []              # (message, target guid, origin text) posted by script events
         for o in pkg.objects:
@@ -810,6 +843,7 @@ class Scene:
         """Forgets every cached picture. Call it after something outside the scene changed (a texture, a font)."""
         self.revision += 1
         self._frame_key = None
+        self._text_images.clear()
         for node in self.nodes.values():
             node.cache = None
 
@@ -819,9 +853,9 @@ class Scene:
 
     def render(self, width=640, height=480, background=(0, 0, 0, 255), scale=None):
         """RGBA image of the current state. (0, 0) of the package is the center of the image.
-        scale: output pixels per logical unit, by default height / 480, so 1280x720 is drawn at 1.5: positions,
+        scale: output pixels per logical unit, by default height / the lines of the game (480, Undercover 720), so 1280x720 is drawn at 1.5: positions,
         sizes and text are laid out at that density, not enlarged afterwards."""
-        scale = float(scale) if scale else height / LOGICAL_HEIGHT
+        scale = float(scale) if scale else height / self.resolver.lines()
         order = []
         self._collect(self.roots, order)
 
@@ -830,26 +864,60 @@ class Scene:
             return (-int(max(0, min(255, z))), -z)
         order.sort(key=key)
         self._visible_nodes = set(order)
+        painted = [n for n in order if n.obj.type in _PAINTED and n.color[3] > 0]
+        self.draw_order = {n: i + 1 for i, n in enumerate(painted)}
+        if self.only is not None:
+            order = [n for n in order if self._belongs(n.obj, self.only)]
+        if self.upto is not None:
+            order = [n for n in order if self.draw_order.get(n, 0) <= self.upto]
         self._canvas_size = (width, height)
         self._scale = scale
         sigs = [self._node_signature(n) for n in order]
-        frame_key = (width, height, scale, background, frozenset(self.hidden), self.device, self.revision, tuple(sigs))
+        frame_key = (width, height, scale, background, frozenset(self.hidden), self.only, self.upto, self.device, self.revision, tuple(sigs))
         if frame_key == self._frame_key and self._frame is not None:
             return self._frame.copy()                       # nothing changed since the last picture
 
         canvas = Image.new("RGBA", (width, height), background)
         self._drawn = []
         for node, sig in zip(order, sigs):
-            kind = node.obj.type
-            if kind in (TYPE_IMAGE, TYPE_COLORED, TYPE_SIMPLE, TYPE_MULTI, TYPE_MOVIE):
-                self._draw_quad(canvas, node, sig)
-            elif kind == TYPE_STRING:
-                self._draw_text(canvas, node, sig)
+            self._paint(canvas, node, sig)
         self._drawn_map = {n: poly for n, poly in self._drawn}
         self._frame_key = frame_key
         self._frame = canvas.copy()
         self.frame_id += 1
         return canvas
+
+    def _paint(self, canvas, node, sig):
+        kind = node.obj.type
+        if kind in (TYPE_IMAGE, TYPE_COLORED, TYPE_SIMPLE, TYPE_MULTI, TYPE_MOVIE):
+            self._draw_quad(canvas, node, sig)
+        elif kind == TYPE_STRING:
+            self._draw_text(canvas, node, sig)
+
+    @staticmethod
+    def _belongs(obj, guid):
+        """The object is the one with this guid or is inside it."""
+        while obj is not None:
+            if obj.guid == guid:
+                return True
+            obj = obj.parent
+        return False
+
+    def picture_of(self, node, paper):
+        """One object (with its children) as it was in the last render, drawn on a copy of the picture `paper` of the same size: (picture, box) or
+        (None, None) when nothing of it was drawn."""
+        canvas, kept, self._drawn = paper.copy(), self._drawn, []
+        try:
+            for n in self.draw_order:
+                if self._belongs(n.obj, node.obj.guid):
+                    self._paint(canvas, n, self._node_signature(n))
+            points = [p for _n, poly in self._drawn if poly for p in poly]
+        finally:
+            self._drawn = kept
+        if not points:
+            return None, None
+        xs, ys = [p[0] for p in points], [p[1] for p in points]
+        return canvas, (min(xs), min(ys), max(xs), max(ys))
 
     def _quad_frame(self, node, width, height):
         """Dest position O and edge vectors Ex, Ey of the quad, in canvas pixels: p(qx, qy) = O + qx Ex + qy Ey."""
@@ -1007,21 +1075,29 @@ class Scene:
         w, h = fng_font.measure_text(font, text, leading, icons)
         x_off = -w * 0.5 if formatting & 1 else (-w if formatting & 2 else 0)
         y_off = -h * 0.5 if formatting & 4 else (-h if formatting & 8 else 0)
-        img, pad_left, pad_top = fng_font.render_text_ex(font, sheet, text, node.color[:3], pad=pad, align=align, leading=leading,
-                                                         icons=icons, origin_y=-y_off)
-
         # Size of a text object is taken as a scale when it looks like one (0.1 to 8)
         size = node.values.get("Size", (1.0, 1.0, 1.0))
         sx, sy = (size[0], size[1]) if 0.1 <= size[0] <= 8 and 0.1 <= size[1] <= 8 else (1.0, 1.0)
         k = self._scale
         sx, sy = sx * font_scale * shrink * k, sy * font_scale * k
+        key = (id(font), id(sheet), text, node.color[:3], align, leading, y_off, self.device, sx, sy, k)
+        made = self._text_images.get(key)
+        if made is None:
+            img, pad_left, pad_top = fng_font.render_text_ex(font, sheet, text, node.color[:3], pad=pad, align=align, leading=leading,
+                                                             icons=icons, origin_y=-y_off)
+            if (sx, sy) != (1.0, 1.0):
+                img = img.resize((max(1, int(img.width * sx)), max(1, int(img.height * sy))),
+                                 Image.NEAREST if sx >= 1 and sy >= 1 and k == 1.0 else Image.BILINEAR)
+            if len(self._text_images) > 1000:
+                self._text_images.clear()
+            made = self._text_images[key] = (img, pad_left, pad_top, sheet, font)       # the font and sheet are kept, so their ids stay theirs
+        img, pad_left, pad_top = made[0].copy(), made[1], made[2]
         if (sx, sy) != (1.0, 1.0):
-            img = img.resize((max(1, int(img.width * sx)), max(1, int(img.height * sy))),
-                             Image.NEAREST if sx >= 1 and sy >= 1 and k == 1.0 else Image.BILINEAR)
             x_off, y_off, pad_x, pad_y = x_off * sx, y_off * sy, pad_left * sx, pad_top * sy
         else:
             pad_x, pad_y = pad_left, pad_top
-        img.putalpha(img.getchannel("A").point(lambda v: v * node.color[3] // 255))
+        if node.color[3] < 255:
+            img.putalpha(img.getchannel("A").point([v * node.color[3] // 255 for v in range(256)]))
         left0, top0 = origin[0] + x_off, origin[1] + y_off
         poly = [(left0, top0), (left0 + w * sx, top0), (left0 + w * sx, top0 + h * sy), (left0, top0 + h * sy)]
         # origin of the text is the object position

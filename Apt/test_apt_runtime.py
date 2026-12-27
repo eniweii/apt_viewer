@@ -194,9 +194,9 @@ import apt_render
 import apt_resources
 renderer = apt_render.Renderer(apt_resources.Resources([], cache_dir=tempfile.mkdtemp(), override_file=os.path.join(tempfile.mkdtemp(), "o.json")))
 rt = hosted("TreeMenu", ticks=60)
-check("hosted: the picture has the screen's size (1280x720), not root.big's 854x480; a root-based Runtime keeps its own",
+check("hosted: the picture has the screen's size (1280x720), not root.big's 854x480",
       rt.stage.width == 1280 and rt.movie.width == 854 and renderer.render_runtime(rt)[0].size == (1280, 720))
-check("a root-based Runtime's stage is its own movie", (lambda r: r.stage is r.movie)(run([], 5)))
+check("root.big on its own is shown in the game's view too (1280x720, not its 854x480)", (lambda r: (r.stage.width, r.stage.height, r.movie.width) == (1280, 720, 854))(run([], 5)))
 
 rt = hosted("PostRace")
 check("hosted PostRace: Down -> OnPadDown, Accept -> OnButtonPressed, Back -> OnPadBack",
@@ -244,7 +244,15 @@ if parent is not None:
     c1.vm_call("swapDepths", [c2], rt.vm)
     check("swapDepths(clip) trades the depths", (c1.depth, c2.depth) == (d2, d1) and parent.children[d2] is c1 and parent.children[d1] is c2)
     c1.vm_call("swapDepths", [float(d1 + 500)], rt.vm)
-    check("swapDepths(number) moves the clip to a free depth", c1.depth == d1 + 500 and parent.children[d1 + 500] is c1 and d2 not in parent.children)
+    new = apt_runtime.SCRIPT_DEPTH + d1 + 500
+    check("swapDepths(number) moves the clip to a free depth", c1.depth == new and parent.children[new] is c1 and d2 not in parent.children)
+    check("getDepth gives the script's number back", c1.vm_call("getDepth", [], rt.vm) == float(d1 + 500))
+    first = min(parent.children)
+    old = parent.children[first]
+    made = parent.vm_call("createEmptyMovieClip", ["made", float(first)], rt.vm)
+    check("a clip a script makes does not replace the timeline's clip of the same number", parent.children[first] is old and made in parent.children.values())
+    parent.jump(parent.frame)
+    check("it stays when the timeline goes to another frame", made in parent.children.values())
 
 rt = run([push(6, "PostRace"), msg(40, "POP")], 200)
 check("POP removes the overlay, the destruct interval ends and OnScreenDestructed switches processing on",

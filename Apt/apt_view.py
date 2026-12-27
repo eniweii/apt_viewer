@@ -35,6 +35,7 @@ from tkinter import ttk
 from PIL import Image, ImageTk
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "common"))
+import layer_panel
 import outpaths
 import apt_inspect
 import apt_movie
@@ -50,11 +51,18 @@ STATUS_TAGS = {"found": "#1b7f2b", "override": "#2a5db0", "dynamic": "#00829b", 
                "unnamed": "#c86400", "undecodable": "#c00000"}
 
 
+SOUND_GAIN = 3.0          # the entries of the bank are mixed low (peaks of 0.05 to 0.3), to sit under music
 RESOLUTIONS = ["Movie", "640x480", "800x600", "1024x768", "1280x720", "1600x900", "1920x1080"]
 
 
 def make_renderer(res, backend="auto"):
-    """skia when installed (much faster), Pillow otherwise or when asked. skia-gpu only when asked (OpenGL, needs glfw)."""
+    """auto: skia on the graphics card when it starts (10 to 90 times faster than on the processor), else skia, else Pillow. Any of them when asked."""
+    if backend == "auto":
+        try:
+            import apt_render_skia_gpu
+            return apt_render_skia_gpu.SkiaGpuRenderer(res)
+        except (ImportError, RuntimeError) as exc:
+            print("no drawing on the graphics card (%s), using the processor" % exc)
     if backend == "skia-gpu":
         try:
             import apt_render_skia_gpu
@@ -147,6 +155,11 @@ class App:
         self.input_var = tk.BooleanVar(value=False)       # keys and mouse go to the movie (the game's pad codes, Flash button events); see apt_input.py
         self.keys_held = set()
         ttk.Checkbutton(bar2, text="Input", variable=self.input_var, command=self.on_input_toggle).pack(side="left", padx=6)
+        self.sound_var = tk.BooleanVar(value=True)        # the UI sounds, while the movie plays (apt_sound.py); not there when the bank is not found
+        self.player = self.make_player(ui_dir)
+        if self.player is not None:
+            ttk.Checkbutton(bar2, text="Sound", variable=self.sound_var).pack(side="left", padx=6)
+            apt_runtime.ENGINE.on_sound = lambda trigger: self.player.play(trigger) if self.playing and self.sound_var.get() else None
         ttk.Label(bar2, text="Space: play/pause   Left/Right: step   Wheel: scroll (Shift: sideways)",
                   foreground="#888").pack(side="left", padx=12)
         self.status = tk.StringVar(value="")
@@ -201,6 +214,11 @@ class App:
         right = ttk.Notebook(panes, width=430)
         self.info = tk.Text(right, wrap="word", font=("Consolas", 9), state="disabled")
         right.add(self.info, text="Selected")
+        self.layers = layer_panel.LayerPanel(right, self.redraw, self.on_layer, self.layer_picture)
+        self.papers = {}                                          # size -> the checkerboard under one layer
+        right.add(self.layers, text="Layers")
+        self.right = right
+        right.bind("<<NotebookTabChanged>>", lambda e: self.layers_shown() and self.redraw(), add="+")
         self.img_tree = ttk.Treeview(right, columns=("status", "png", "texture", "pack"), show="tree headings")
         self.img_tree.heading("#0", text="Image")
         self.img_tree.column("#0", width=70)
@@ -296,6 +314,7 @@ class App:
             self.status.set(mv)
             return
         self.movie = mv
+        self.layers.reset()
         labels = []
         for i, frame in enumerate(mv.frames):
             for c in frame:
@@ -353,6 +372,9 @@ class App:
         self.renderer.loop_sprites = self.loop_var.get()
         self.renderer.fast_images = self.fast_var.get()      # Skia only: faster, not pixel exact
         self.renderer.grid, self.renderer.anchors, self.renderer.labels = self.grid_var.get(), self.anchor_var.get(), self.label_vis_var.get()
+        lp = self.layers
+        self.renderer.hidden, self.renderer.only, self.renderer.upto = lp.hidden, lp.only, lp.upto
+        rows = self.renderer.layer_rows = [] if self.layers_shown() and (not self.playing or lp.due()) else None
         if self.rt_var.get() and self.rt is not None:
             img, self.hits = self.renderer.render_runtime(self.rt, 1.0, size)
             labels = [c["label"] for c in mv.frames[self.rt.root.frame] if c["op"] == "label"] if mv.frames else []
@@ -365,6 +387,9 @@ class App:
             img, self.hits, labels = self.renderer.render(mv, frame, 1.0, size)
             head = "%s  frame %d/%d %s" % (mv.name, frame, len(mv.frames) - 1, labels or "")
         self.scale = zoom
+        self.renderer.layer_rows = None
+        if rows is not None:
+            lp.fill(rows)
         t_drawn = time.perf_counter()
         rgb = img.convert("RGB")
         out_size = rgb.size                                       # the rendered (and saved) size, whatever the zoom
@@ -381,7 +406,7 @@ class App:
                 self.canvas.itemconfigure(self.canvas_img, image=self.photo)
             self.canvas.configure(scrollregion=(0, 0, rgb.width, rgb.height))
             self.canvas_size = rgb.size
-        self.canvas.delete("sel")
+        self.show_box()
         st = self.renderer.stats
         t_shown = time.perf_counter()
         timing = "step %.1f  draw %.1f  show %.1f ms" % (getattr(self, "t_step", 0.0), (t_drawn - t_start) * 1000.0, (t_shown - t_drawn) * 1000.0)
@@ -393,17 +418,49 @@ class App:
         else:
             self.move_playhead()
 
+    # ---- the Layers list
+    def layers_shown(self):
+        return str(self.right.select()) == str(self.layers)
+
+    def show_box(self):
+        """The yellow frame around the selected layer."""
+        self.canvas.delete("sel")
+        box = self.renderer.layer_box(self.layers.selected) if self.layers.selected is not None else None
+        if box is not None:
+            self.canvas.create_rectangle(*(v * self.scale for v in box), outline="#ffff00", width=2, tags="sel")
+
+    def on_layer(self, key):
+        """A row of the list was clicked: its frame in the picture and what it is under Selected."""
+        self.show_box()
+        found = [h for h in self.hits if h[1].get("key", ())[:len(key)] == key]
+        if found:
+            exact = [h for h in found if h[1]["key"] == key]
+            self.tell(exact[-1][1] if exact else dict(found[-1][1]), [])
+
+    def layer_picture(self, key):
+        size = self.output_size()
+        w, h, _sx, _sy = apt_render.output_geometry(self.rt.stage if self.rt_var.get() and self.rt is not None else self.movie, 1.0, size)
+        paper = self.papers.get((w, h)) or self.papers.setdefault((w, h), layer_panel.checkerboard((w, h)))
+        if self.rt_var.get() and self.rt is not None:
+            draw = lambda: self.renderer.render_runtime(self.rt, 1.0, size)[0]
+        else:
+            draw = lambda: self.renderer.render(self.movie, int(self.frame_var.get()), 1.0, size)[0]
+        img, box = self.renderer.layer_alone(key, draw, paper)
+        return layer_panel.cropped(img, box) if box is not None else None
+
     def on_click(self, e):
         if self.input_active():
             self.send_mouse("down", e)
             return
         x, y = self.canvas.canvasx(e.x) / self.scale, self.canvas.canvasy(e.y) / self.scale      # picture pixels
         found = [h for h in self.hits if h[0][0] <= x <= h[0][2] and h[0][1] <= y <= h[0][3]]
-        self.canvas.delete("sel")
-        if not found:
-            return
-        bbox, info = found[-1]
-        self.canvas.create_rectangle(*(v * self.scale for v in bbox), outline="#ffff00", width=2, tags="sel")
+        self.layers.select(found[-1][1].get("key") if found else None)
+        self.show_box()
+        if found:
+            self.tell(found[-1][1], found)
+
+    def tell(self, info, found):
+        """What an object is, under Selected. found: all that is under the pointer."""
         if self.rt_var.get() and self.rt is not None and info.get("mc") is not None:
             text = apt_inspect.inspector_text(self.rt, info, self.assign)
             for i in info.get("images", []):
@@ -493,6 +550,18 @@ class App:
         self.toggle_play()
 
     # ---- input to the movie (Input checkbox): keys as the game's pad codes, the mouse as Flash button events
+    def make_player(self, ui_dir):
+        """The player of the UI sounds, or None: it needs the engine feed and the sound bank of the game folder."""
+        import apt_engine
+        import apt_sound
+        folder = os.path.dirname(os.path.abspath(ui_dir)) if os.path.isfile(ui_dir) else ui_dir
+        path = apt_sound.find_bank(folder, apt_engine.find_data()["dir"]) if apt_runtime.ENGINE is not None else None
+        try:
+            return apt_sound.Player(path, SOUND_GAIN) if path else None
+        except (OSError, ValueError) as e:
+            print("UI sounds: %s: %s" % (path, e))
+            return None
+
     def input_active(self):
         return self.input_var.get() and self.rt_var.get() and self.rt is not None
 
@@ -507,7 +576,7 @@ class App:
     def stage_xy(self, e):
         """A canvas pixel in the movie's own coordinates (zoom and output size undone)."""
         px, py = self.canvas.canvasx(e.x) / self.scale, self.canvas.canvasy(e.y) / self.scale
-        _w, _h, sx, sy = apt_render.output_geometry(self.movie, 1.0, self.output_size())
+        _w, _h, sx, sy = apt_render.output_geometry(self.rt.stage if self.rt is not None else self.movie, 1.0, self.output_size())
         return px / sx, py / sy
 
     def send_mouse(self, kind, e, delta=0.0):
@@ -747,7 +816,7 @@ def main():
     ap.add_argument("--cache", default="apt_cache")
     ap.add_argument("--overrides", default="apt_overrides.json")
     ap.add_argument("--stubs", default="apt_stubs.json", help="what the game would give a screen (stub values and a scenario)")
-    ap.add_argument("--renderer", choices=("auto", "skia", "skia-gpu", "pillow"), default="auto", help="drawing backend (auto: skia if installed; skia-gpu: Skia on OpenGL, needs glfw, never chosen by auto)")
+    ap.add_argument("--renderer", choices=("auto", "skia", "skia-gpu", "pillow"), default="auto", help="drawing backend (auto: skia-gpu when it starts, else skia, else pillow; skia-gpu: Skia on OpenGL, needs glfw)")
     ap.add_argument("--engine-map", default=None, help="apt_engine_map.json: install the natives of nfs.exe and feed them with game data (apt_engine.py)")
     ap.add_argument("--lang", default=None, help="folder with English_Global.bin, English_Frontend.bin, English_InGame.bin")
     ap.add_argument("--attrib", default=None, help="attrib dump (UndercoverVLT_Dumper json)")

@@ -139,6 +139,8 @@ class SkiaRenderer(apt_render.Renderer):
         r, g, b, _a = argb(bg) if bg is not None else (0.2, 0.2, 0.2, 1.0)
         surface = skia.Surface(w, h)
         surface.getCanvas().clear(skia.ColorSetARGB(255, int(r * 255), int(g * 255), int(b * 255)))
+        if self.paper is not None:
+            surface.getCanvas().drawImage(self._sk(self.paper), 0, 0)
         return surface, Layer(surface.getCanvas(), w, h), sx, sy
 
     @staticmethod
@@ -149,7 +151,7 @@ class SkiaRenderer(apt_render.Renderer):
     def render(self, movie, frame=0, scale=1.0, size=None):
         objs, bg, labels = movie.display_list(movie.frames, frame)
         surface, layer, sx, sy = self._surface(movie, scale, bg, size)
-        self.hits, self.stats = [], {}
+        self._begin()
         self._list(layer, movie, objs, (sx, 0, 0, sy, 0, 0), apt_render.CX_IDENTITY, [], 0, frame)
         if self.grid:
             self._grid(layer, sx, sy)
@@ -157,7 +159,7 @@ class SkiaRenderer(apt_render.Renderer):
 
     def render_runtime(self, rt, scale=1.0, size=None):
         surface, layer, sx, sy = self._surface(rt.stage, scale, rt.bg, size)
-        self.hits, self.stats = [], {}
+        self._begin()
         self._list(layer, rt.movie, rt.render_list(), (sx, 0, 0, sy, 0, 0), apt_render.CX_IDENTITY, [], 0, rt.root.frame)
         if self.grid:
             self._grid(layer, sx, sy)
@@ -182,7 +184,7 @@ class SkiaRenderer(apt_render.Renderer):
         while i < len(objs):
             o = objs[i]
             clip = o["clip"]
-            if clip not in (M.NO_CLIP, 0) and clip > o["depth"]:
+            if clip not in (M.NO_CLIP, 0) and clip > o["depth"] and self._cuts(o):
                 j, inner = i + 1, []
                 while j < len(objs) and objs[j]["depth"] <= clip:
                     inner.append(objs[j])
@@ -202,13 +204,17 @@ class SkiaRenderer(apt_render.Renderer):
         """Draw one placed object. A clip the game gave a texture (`TextureHash`, see apt_runtime) lends it to the unnamed images below it."""
         mc = o.get("mc")
         th = mc.vars.get("TextureHash") if mc is not None else None
-        prev = self.bound_hash
+        prev, was = self.bound_hash, self.bound_level
         if isinstance(th, float) and th == th:
-            self.bound_hash = int(th)
+            self.bound_hash, self.bound_level = int(th), len(path)
+        self.bound_direct = len(path) == self.bound_level + 1
+        above, self._key = self._key, self._key + (o.get("depth", 0),)
+        masked, self._mask = self._mask, self._mask or not record
         try:
             self._object_draw(layer, movie, o, m, cx, path, depth, clock, record)
         finally:
-            self.bound_hash = prev
+            self.bound_hash, self.bound_level = prev, was
+            self._key, self._mask = above, masked
 
     def _object_draw(self, layer, movie, o, m, cx, path, depth, clock, record=True):
         mc = o.get("mc")                                    # a clip of the runtime: its own character (the root of a movie that loadMovie brought in has none in `movie`)
@@ -219,6 +225,8 @@ class SkiaRenderer(apt_render.Renderer):
         ccx = apt_render.cx_compose(cx, o["scale"], o.get("bias", 0))
         here = path + ["%s#%d" % (o["name"] or "obj", o["char"])]
         info = {"char": o["char"], "name": o["name"], "path": " > ".join(here), "movie": movie.name}
+        if not self._layer(o, char, movie, ccx, info, record):
+            return
         if char is None:
             imp = next((i for i in movie.imports if i["id"] == o["char"]), None)
             info.update(kind="import", detail="%s / %s" % (imp["movie"], imp["name"]) if imp else "character not in this movie")
@@ -341,6 +349,9 @@ class SkiaRenderer(apt_render.Renderer):
                 else:
                     sc = apt_render.STATUS_COLORS.get(im["status"], (255, 0, 255, 150))
                     c.drawPaint(skia.Paint(Color=skia.ColorSetARGB(int(sc[3] * cx[3]), sc[0], sc[1], sc[2])))
+            elif not skip and (plain := self._bound_plain(char)) is not None:
+                c.concat(_matrix(plain[1]))
+                self._shape_image(c, plain[0], cx[:4], abs(mat[0] * mat[3] - mat[1] * mat[2]) * local_area, add)
             elif not skip:
                 c.drawPaint(skia.Paint(Color4f=skia.Color4f(tint[0] + add[0], tint[1] + add[1], tint[2] + add[2], tint[3] + add[3])))
             c.restore()
@@ -355,12 +366,10 @@ class SkiaRenderer(apt_render.Renderer):
     def _text(self, layer, movie, char, mat, cx, info, record, mc=None):
         c = layer.canvas
         font_char = movie.chars.get(char["font_id"])
-        font, sheet = self.res.font_for(font_char["name"] if font_char else None)
+        font, sheet = self.res.font_for(font_char["name"] if font_char else None, char["height"])
         shown = mc.text_value() if mc is not None else None          # what the scripts put in the field, else the initial text
         text = shown if shown is not None else (char["text"] or ("{%s}" % char["variable"] if char["variable"] else ""))
-        if apt_render.LOCALIZE is not None:
-            text = apt_render.LOCALIZE(text)
-        text = text.replace("^", "\n").replace("\\n", "\n")
+        text = apt_render.shown_text(text)
         l, t, r, b = char["bounds"]
         corners = [mapply(mat, l, t), mapply(mat, r, t), mapply(mat, r, b), mapply(mat, l, b)]
         info.update(text=text, variable=char["variable"], font=font_char["name"] if font_char else None, height=char["height"])

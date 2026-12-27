@@ -209,9 +209,12 @@ class Resources:
         return tex, others
 
     # ---- fonts
-    def font_for(self, name):
-        """(AptFont, sheet image) for an APT font name, or (None, None)."""
+    def font_for(self, name, height=0):
+        """(AptFont, sheet image) for an APT font name, or (None, None) when no fonts are loaded. A name the game has no font for (Arial, Times ...)
+        gets the loaded font whose size is nearest to the text's, the first one of the file on a tie, as nfs.exe does (0x8045F0)."""
         font = self.fonts.get((name or "").upper())
+        if font is None and name and self.fonts:
+            font = min(self.fonts.values(), key=lambda f: abs(f.nominal - height))
         if font is None:
             return None, None
         key = "font|" + font.name

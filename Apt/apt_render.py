@@ -103,6 +103,16 @@ def fit_matrix(blk, size):
     return (a * rw, b * rh, c * rw, d * rh, tx * rw, ty * rh)
 
 
+def shown_text(text):
+    """A text as it is drawn: `~KEY` strings resolved. A `^` in front marks a text as raw (nfs.exe 0x5474E0 puts one there when it is missing; the
+    scripts write "^" + name) and is not drawn; anywhere else it is the line break of the language files."""
+    if text.startswith("^"):
+        text = text[1:]
+    elif LOCALIZE is not None:
+        text = LOCALIZE(text)
+    return text.replace("^", "\n").replace("\\n", "\n")
+
+
 LOCALIZE = None        # callable(text) -> text that resolves `~KEY` strings; the viewer sets it from the engine's language tables (apt_view.py)
 
 
@@ -110,15 +120,19 @@ def text_measure(res):
     """Hook for Runtime.text_measure: textWidth of a text field, from the same glyph advances the renderer draws with. None: font not found."""
     def measure(movie, char, text):
         font_char = movie.chars.get(char["font_id"])
-        font, _sheet = res.font_for(font_char["name"] if font_char else None)
+        font, _sheet = res.font_for(font_char["name"] if font_char else None, char["height"])
         if font is None:
             return None
         scale = char["height"] / font.nominal if char["height"] > 0 else 1.0
-        return apt_font.text_width(font, text.replace("^", "\n").replace("\\n", "\n")) * scale
+        return apt_font.text_width(font, text[text.startswith("^"):].replace("^", "\n").replace("\\n", "\n")) * scale
     return measure
 
 
 class Renderer:
+    bound_hash = None                     # TextureHash of the nearest clip above that has one
+    bound_level = -9                      # how deep that clip is
+    bound_direct = False                  # the object being drawn sits right in it
+
     def __init__(self, resources, boxes=False):
         self.res = resources
         self.boxes = boxes
@@ -129,8 +143,71 @@ class Renderer:
         self.labels = False             # instance name or character id next to the anchor
         self.hits = []
         self.stats = {}
-        self.bound_hash = None            # TextureHash of the nearest clip above that has one
         self._text_cache = {}           # (font, text, align, width, wrap) -> glyph image, kept small
+
+    # ---- layers (common/layer_panel.py): a layer is named by the depths it is placed at, from the stage down
+    hidden, only, upto = frozenset(), None, None      # keys left out with all in them; the one key to draw; the number of the last thing drawn
+    paper = None                                      # a picture under everything instead of the background (one layer shown alone)
+    layer_rows = None                                 # a list: every object of the next picture is noted in it
+    _key, _leaf, _mask = (), 0, False                 # where the drawing is, how many things it has drawn, whether it draws a mask
+
+    def _begin(self, canvas=None):
+        self.hits, self.stats = [], {}
+        self._key, self._leaf, self._mask = (), 0, False
+        if canvas is not None and self.paper is not None:
+            canvas.paste(self.paper)
+
+    def _is_hidden(self, key):
+        return bool(self.hidden) and any(key[:i] in self.hidden for i in range(1, len(key) + 1))
+
+    def _in_only(self, key):
+        return self.only is None or key[:len(self.only)] == self.only or self.only[:len(key)] == key
+
+    def _cuts(self, o):
+        """False: this mask does not cut now, because it is left out or is the layer shown alone."""
+        key = self._key + (o["depth"],)
+        return not self._is_hidden(key) and not (self.only is not None and self.only[:len(key)] == key)
+
+    def _layer(self, o, char, movie, cx, info, record):
+        """Notes an object for the Layers list and says whether it is drawn. What is left out is still walked through, so the list stays whole."""
+        key = info["key"] = self._key
+        record = record and not self._mask                      # what is inside a mask is part of it: no number, and it goes on cutting
+        group = char is not None and char["type"] == "Sprite"
+        order = None
+        if record and not group:
+            self._leaf += 1
+            order = self._leaf
+        shown = not self._is_hidden(key) and (not record or self._in_only(key)) and (order is None or self.upto is None or order <= self.upto)
+        if self.layer_rows is not None:
+            detail = ""
+            if char is None:
+                detail = "not in this movie"
+            elif char["type"] == "Text":
+                mc = o.get("mc")
+                text = mc.text_value() if mc is not None else None
+                detail = (text if text is not None else char["text"] or char["variable"] or "").replace("\n", " ")[:60]
+            elif char["type"] in ("Shape", "Bitmap"):
+                ids = [char["id"]] if char["type"] == "Bitmap" else sorted({b["image"] for b in char.get("blocks") or () if b["image"]})
+                detail = ", ".join((movie.png_name(i) or "image %d" % i).rsplit(".", 1)[0] for i in ids)
+            self.layer_rows.append(dict(key=key, parent=key[:-1] or None, place=o["depth"], name=o["name"] or "#%d" % o["char"],
+                                        kind=char["type"] if char is not None else "import", detail=detail, order=order, mask=not record,
+                                        drawn=shown and cx[3] + cx_add(cx)[3] >= 0.5 / 255))
+        return shown or group
+
+    def layer_box(self, key):
+        """Where a layer (all in it) was in the last picture, or None."""
+        boxes = [b for b, info in self.hits if info.get("key", ())[:len(key)] == key]
+        return (min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes)) if boxes else None
+
+    def layer_alone(self, key, draw, paper):
+        """(picture, box) of one layer on `paper`: draw() draws the frame with this renderer. The state of the last picture stays."""
+        kept = self.hits, self.stats, self.hidden, self.only, self.upto, self.layer_rows, self.paper, self.grid
+        self.hidden, self.only, self.upto, self.layer_rows, self.paper, self.grid = frozenset(), key, None, None, paper, False
+        try:
+            img = draw()
+            return img, self.layer_box(key)
+        finally:
+            self.hits, self.stats, self.hidden, self.only, self.upto, self.layer_rows, self.paper, self.grid = kept
 
     # ---- entry
     def render(self, movie, frame=0, scale=1.0, size=None):
@@ -138,7 +215,7 @@ class Renderer:
         objs, bg, labels = movie.display_list(movie.frames, frame)
         r, g, b, a = argb(bg) if bg is not None else (0.2, 0.2, 0.2, 1.0)
         canvas = Image.new("RGBA", (w, h), (int(r * 255), int(g * 255), int(b * 255), 255))
-        self.hits, self.stats = [], {}
+        self._begin(canvas)
         self._list(canvas, movie, objs, (sx, 0, 0, sy, 0, 0), CX_IDENTITY, [], 0, frame)
         if self.grid:
             self._grid(canvas, sx, sy)
@@ -159,7 +236,7 @@ class Renderer:
         w, h, sx, sy = output_geometry(rt.stage, scale, size)
         r, g, b, _a = argb(rt.bg) if rt.bg is not None else (0.2, 0.2, 0.2, 1.0)
         canvas = Image.new("RGBA", (w, h), (int(r * 255), int(g * 255), int(b * 255), 255))
-        self.hits, self.stats = [], {}
+        self._begin(canvas)
         self._list(canvas, movie, rt.render_list(), (sx, 0, 0, sy, 0, 0), CX_IDENTITY, [], 0, rt.root.frame)
         if self.grid:
             self._grid(canvas, sx, sy)
@@ -173,7 +250,7 @@ class Renderer:
         while i < len(objs):
             o = objs[i]
             clip = o["clip"]
-            if clip not in (M.NO_CLIP, 0) and clip > o["depth"]:
+            if clip not in (M.NO_CLIP, 0) and clip > o["depth"] and self._cuts(o):
                 mask = Image.new("RGBA", layer.size, (0, 0, 0, 0))
                 self._object(mask, movie, o, m, cx, path, depth, clock, record=False)
                 j, inner = i + 1, []
@@ -193,13 +270,27 @@ class Renderer:
         """Draw one placed object. A clip the game gave a texture (`TextureHash`, see apt_runtime) lends it to the unnamed images below it."""
         mc = o.get("mc")
         th = mc.vars.get("TextureHash") if mc is not None else None
-        prev = self.bound_hash
+        prev, was = self.bound_hash, self.bound_level
         if isinstance(th, float) and th == th:
-            self.bound_hash = int(th)
+            self.bound_hash, self.bound_level = int(th), len(path)
+        self.bound_direct = len(path) == self.bound_level + 1
+        above, self._key = self._key, self._key + (o.get("depth", 0),)
+        masked, self._mask = self._mask, self._mask or not record
         try:
             self._object_draw(layer, movie, o, m, cx, path, depth, clock, record)
         finally:
-            self.bound_hash = prev
+            self.bound_hash, self.bound_level = prev, was
+            self._key, self._mask = above, masked
+
+    def _bound_plain(self, char):
+        """The runtime-bound texture for a shape that is only one filled rectangle: the other kind of placeholder (a black box right in the clip that
+        carries the TextureHash, as in ChallengeSeries). (image, matrix image pixels -> shape) or None. ASSUMED: the picture fills the rectangle."""
+        blocks = char.get("blocks") or []
+        if not (self.bound_hash and self.bound_direct and len(blocks) == 1 and not blocks[0]["image"] and len(blocks[0]["triangles"]) == 2):
+            return None
+        im = self.res.image_for_hash(self.bound_hash)["image"]
+        l, t, r, b = char["bounds"]
+        return (im, ((r - l) / im.size[0], 0.0, 0.0, (b - t) / im.size[1], l, t)) if im is not None else None
 
     def _bound(self, im):
         """The runtime-bound texture instead of an unnamed image (a placeholder), when a clip above has one."""
@@ -216,6 +307,8 @@ class Renderer:
         ccx = cx_compose(cx, o["scale"], o.get("bias", 0))
         here = path + ["%s#%d" % (o["name"] or "obj", o["char"])]
         info = {"char": o["char"], "name": o["name"], "path": " > ".join(here), "movie": movie.name}
+        if not self._layer(o, char, movie, ccx, info, record):
+            return
         if char is None:
             imp = next((i for i in movie.imports if i["id"] == o["char"]), None)
             info.update(kind="import", detail="%s / %s" % (imp["movie"], imp["name"]) if imp else "character not in this movie")
@@ -347,7 +440,11 @@ class Renderer:
                     region = Image.new("RGBA", (w, h), col)
                     tint, add = (1, 1, 1, cx[3]), NO_ADD
             else:
-                region = Image.new("RGBA", (w, h), (255, 255, 255, 255))
+                plain = self._bound_plain(char)
+                if plain is not None:
+                    region, tint = self._sample(plain[0], mmul(mat, plain[1]), bx, by, w, h), cx[:4]
+                else:
+                    region = Image.new("RGBA", (w, h), (255, 255, 255, 255))
             region = self._tint(region, tint, add)
             region.putalpha(ImageChops.multiply(region.getchannel("A"), mask))
             layer.alpha_composite(region, (bx, by))
@@ -364,12 +461,10 @@ class Renderer:
 
     def _text(self, layer, movie, char, mat, cx, info, record, mc=None):
         font_char = movie.chars.get(char["font_id"])
-        font, sheet = self.res.font_for(font_char["name"] if font_char else None)
+        font, sheet = self.res.font_for(font_char["name"] if font_char else None, char["height"])
         shown = mc.text_value() if mc is not None else None          # what the scripts put in the field, else the initial text
         text = shown if shown is not None else (char["text"] or ("{%s}" % char["variable"] if char["variable"] else ""))
-        if LOCALIZE is not None:
-            text = LOCALIZE(text)
-        text = text.replace("^", "\n").replace("\\n", "\n")          # ^ is a line break in the game strings
+        text = shown_text(text)
         l, t, r, b = char["bounds"]
         corners = [mapply(mat, l, t), mapply(mat, r, t), mapply(mat, r, b), mapply(mat, l, b)]
         info.update(text=text, variable=char["variable"], font=font_char["name"] if font_char else None, height=char["height"])

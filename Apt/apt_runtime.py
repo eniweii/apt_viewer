@@ -21,6 +21,7 @@ import collections
 import math
 import os
 import re
+import types
 
 import apt_actions as AA
 import apt_movie as M
@@ -234,7 +235,7 @@ class MC:
             return VM.UNDEF
         if low == "createemptymovieclip":
             number = VM.to_number(args[1]) if len(args) > 1 else 0.0
-            depth = int(number) if number == number else 0
+            depth = SCRIPT_DEPTH + (int(number) if number == number else 0)
             mc = MC(self.rt, None, depth, VM.to_str(args[0]) if args else "", M.IDENTITY, 0xFFFFFFFF, self, self.rt.tick)
             self.children[depth] = mc                 # an empty clip: it draws nothing, but scripts hang handlers (onEnterFrame) on it
             return mc
@@ -255,7 +256,7 @@ class MC:
                 return self.text_format
             return self.rt.vm.globals.props["TextFormat"].construct(self.rt.vm, [])
         if low == "getdepth":
-            return float(self.depth)
+            return float(self.depth - SCRIPT_DEPTH)
         if low == "swapdepths":
             return self.swap_depths(args)
         if low == "hittest":
@@ -316,7 +317,7 @@ class MC:
         if cid is None or number != number:
             self.rt.vm.note("attachMovie %s: no such symbol in %s" % (VM.to_str(args[0]), self.ctx.movie.name))
             return VM.UNDEF
-        return self._new_child(cid, VM.to_str(args[1]), int(number), M.IDENTITY, 0xFFFFFFFF, args[3] if len(args) > 3 else None)
+        return self._new_child(cid, VM.to_str(args[1]), SCRIPT_DEPTH + int(number), M.IDENTITY, 0xFFFFFFFF, args[3] if len(args) > 3 else None)
 
     def duplicate(self, args):
         """duplicateMovieClip(newName, depth, initObject): a sibling of the same symbol at the same placement."""
@@ -325,7 +326,7 @@ class MC:
         number = VM.to_number(args[1])
         if number != number:
             return VM.UNDEF
-        return self.parent._new_child(self.placed_id, VM.to_str(args[0]), int(number), self.matrix(), self.cx_scale(), args[2] if len(args) > 2 else None, self.placed_bias)
+        return self.parent._new_child(self.placed_id, VM.to_str(args[0]), SCRIPT_DEPTH + int(number), self.matrix(), self.cx_scale(), args[2] if len(args) > 2 else None, self.placed_bias)
 
     def swap_depths(self, args):
         """swapDepths(depth or clip): the clip takes that depth, a clip that is there goes to the depth this one had."""
@@ -338,7 +339,7 @@ class MC:
             new = a.depth if other is not None else None
         else:
             n = VM.to_number(a)
-            new = int(n) if n == n else None
+            new = SCRIPT_DEPTH + int(n) if n == n else None
             other = parent.children.get(new) if new is not None else None
         if new is None or new == self.depth:
             return VM.UNDEF
@@ -500,7 +501,7 @@ class MC:
     def jump(self, fi):
         """Move to frame fi: rebuild the display list, keep instances that stay."""
         objs, _bg, _lb = self.ctx.movie.display_list(self.frames, fi)
-        keep, fresh = {}, []
+        keep, fresh = {d: ch for d, ch in self.children.items() if d >= SCRIPT_DEPTH}, []      # what scripts made is not part of the timeline
         for o in objs:
             old = self.children.get(o["depth"])
             if old is not None and old.placed_id == o["char"]:
@@ -649,6 +650,8 @@ def host_mode(movie):
     return HOST_SCREEN if _root_big(movie) else HOST_NONE
 
 
+GAME_VIEW = types.SimpleNamespace(width=1280, height=720)    # what the game shows root.big and its screens in (nfs.exe 0x7426F0 and 0x742720; 960 x 720 below 1.34:1)
+SCRIPT_DEPTH = 0x4000        # a depth a script gives counts from here, above every depth of the timeline; nfs.exe (0x9CEFE0) keeps the clips from 0x4000 up when a timeline goes to another frame
 ENGINE = None                # an apt_engine.Engine (set by the viewer), or None
 TICKS_PER_SECOND = 30.0      # not read from the file: the viewer ticks once per frame and assumes 30 frames per second for getTimer()
 
@@ -698,7 +701,7 @@ class Runtime:
         self.ui_dir = ui_dir or (os.path.dirname(os.path.abspath(movie.path)) if getattr(movie, "path", None) else None)   # where loadMovie looks
         root_path = _root_big(movie) if host == HOST_SCREEN and ENGINE is not None else None
         self.host = ScreenHost(self, movie) if root_path else None      # HOST_SCREEN: `movie` is a screen, root.big is the movie that runs and starts it
-        self.stage = movie                     # whose size the picture has: the screen's (1280x720, the game's view) when hosted, not root.big's 854x480
+        self.stage = GAME_VIEW if os.path.basename(getattr(movie, "path", None) or "").lower() == "root.big" and ENGINE is not None else movie      # whose size the picture has: the screen's (1280x720, the game's view) when hosted, not root.big's 854x480
         if self.host:
             movie = M.load(root_path)
         self.movie = movie
@@ -773,6 +776,28 @@ class Runtime:
             except VM.Unsupported as e:
                 self._error(0, "setInterval callback: %s" % e)
             self.run_scenario(self.tick)
+            self.run_screen_calls()
+
+    def run_screen_calls(self):
+        """The calls the game makes to a function of a screen (Engine.screen_call): the topmost screen that has the function gets it. The values the
+        game writes into clips of a screen (Engine.screen_set) go to the topmost overlay that has the clip."""
+        while ENGINE is not None and ENGINE.sets:
+            path, name, value = ENGINE.sets.pop(0)
+            for o in sorted((c for c in list(self.root.children.values()) if c.name and not c.removed and re.fullmatch(r"overlay_\d+", c.name.lower())),
+                            key=lambda c: -int(c.name[8:])) + [self.root]:
+                for part in path.split("."):
+                    o = self.vm.get_member(o, part) if isinstance(o, MC) else None
+                if isinstance(o, MC):
+                    self.vm.set_member(o, name, VM.from_json(value, name), None)
+                    break
+        while ENGINE is not None and ENGINE.calls:
+            name, args = ENGINE.calls.pop(0)
+            overlays = [c.name for c in list(self.root.children.values()) if c.name and not c.removed and re.fullmatch(r"overlay_\d+", c.name.lower())]
+            overlays.sort(key=lambda n: int(n[8:]), reverse=True)
+            for path in ["_root.%s.Screen" % n for n in overlays] + ["_root.Screen"]:
+                if isinstance(self.resolve(path + "." + name), (VM.Func, VM.Native)):
+                    self.apply_op({"op": "call", "path": path + "." + name, "args": args})
+                    break
 
     def seek(self, tick):
         if tick < self.tick:

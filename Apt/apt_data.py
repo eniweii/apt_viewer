@@ -111,6 +111,11 @@ class Attrib:
             return self.names.get(int(key, 16), key)
         return key
 
+    def raw(self, class_name):
+        """The collections of a class as the dump has them (name, hash, parent_hash, values), field names resolved."""
+        c = self._classes.get(class_name)
+        return [dict(col, values={self.name(k): v for k, v in col["values"].items()}) for col in c["collections"]] if c else []
+
     def collections(self, class_name):
         """{collection name: {field name: value}} of a class."""
         c = self._classes.get(class_name)

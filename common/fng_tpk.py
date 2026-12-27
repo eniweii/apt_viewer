@@ -22,7 +22,7 @@ Layout, all little-endian, positions are absolute in the file:
         The texture data base is the start of part 0x33320002 plus 0x80.
   Texture header (0x58 bytes): +0x0C key, +0x14 data offset, +0x18 palette offset (-1 = none),
     +0x1C data size, +0x20 palette size, +0x28 width u16, +0x2A height u16, +0x2E compression u8,
-    +0x32 mip count u8. Data = pixels of the biggest mip first (palette is stored apart).
+    +0x32 mip count u8, +0x33 repeat u8 (1 across, 2 down, 3 both, 0 = the edge is held). Data = pixels of the biggest mip first (palette is stored apart).
   Compression: 4 / 8 palette, 17 = ARGB1555, 18 = RGB565, 24, 32 = B,G,R,A bytes, 34 = DXT1, 36 = DXT3,
     38 = DXT5, 39 = DXTN (previewed as DXT5), 40 = L8.
   Palette entries are B,G,R,A bytes.
@@ -123,13 +123,14 @@ class TpkTexture:
     pixels and palette are in data / palette (pixel_pos is then the slot position, unique per texture)."""
     __slots__ = ("path", "tpk", "name", "key", "width", "height", "compression", "mips",
                  "pixel_pos", "pixel_size", "palette_pos", "palette_size", "data", "palette",
-                 "version", "xenon", "fourcc")
+                 "version", "xenon", "fourcc", "repeat")
 
     def __init__(self):
         self.data = None
         self.palette = None
         self.version = 0                # TPK version of the pack (8 Carbon family, 9 Undercover)
         self.xenon = False              # Xbox 360 data: big-endian and tiled
+        self.repeat = 0                 # 1 repeats across, 2 down, 3 both; 0 = the edge pixels are held
         self.fourcc = 0                 # format code of the header part 2 (Undercover), 0 = not known
 
     @property
@@ -345,6 +346,7 @@ def _header_fields(buf, h, tex):
     tex.width, tex.height = struct.unpack_from("<HH", buf, h + 0x28)
     tex.compression = buf[h + 0x2E]
     tex.mips = buf[h + 0x32]
+    tex.repeat = buf[h + 0x33] & 3
     tex.name = bytes(buf[h + 0x59:h + 0x59 + name_len]).split(b"\0")[0].decode("latin-1")
     if not (0 < tex.width <= MAX_DIM and 0 < tex.height <= MAX_DIM):
         raise TpkError(f"{tex.name}: bad size {tex.width}x{tex.height}")
@@ -506,6 +508,7 @@ def read_tpk(mm, path, start, end, index, after=None):
         tex.width, tex.height = struct.unpack_from("<HH", mm, pos + 0x28)
         tex.compression = mm[pos + 0x2E]
         tex.mips = mm[pos + 0x32]
+        tex.repeat = mm[pos + 0x33] & 3
         name_len = mm[pos + 0x58]
         tex.name = bytes(mm[pos + 0x59:pos + 0x59 + name_len]).split(b"\0")[0].decode("latin-1")
         tex.pixel_pos = base + pixel_off
@@ -785,7 +788,14 @@ def texture_note(tex):
 
 
 def decode(tex):
-    """Returns the base mip of a texture as an RGBA Pillow image. Raises TpkError if it can not."""
+    """Returns the base mip of a texture as an RGBA Pillow image. Raises TpkError if it can not.
+    img.info["repeat"] tells how the texture goes on outside its edges (TpkTexture.repeat)."""
+    img = _decode(tex)
+    img.info["repeat"] = tex.repeat
+    return img
+
+
+def _decode(tex):
     if not HAVE_PIL:
         raise TpkError("Pillow is not installed (pip install pillow)")
     w, h, comp = tex.width, tex.height, tex.compression

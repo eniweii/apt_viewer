@@ -12,7 +12,7 @@ Block, little-endian:
   0x200  'FntF' header ('FNTF' in some fonts), offsets below are from here
     +0x04 u32 ?          +0x08 u16 ?          +0x0A u16 glyph count + 1 (?)
     +0x0C u16 9 (space width?)  +0x0E u16 13 (?)
-    +0x18 u32 offset of the kerning table      +0x1C u32 size of the font data
+    +0x18 u32 offset of the kerning table (0 = no kerning, the glyph count field gives the number of records)      +0x1C u32 size of the font data
     +0x24 u32 line height                      +0x34 u32 127 (?)
     +0x40 f32 1 / sheet width                  +0x44 f32 1 / sheet height
     +0x90 glyph records, 16 bytes each, up to the kerning table:
@@ -38,6 +38,7 @@ except ImportError:
 
 HEADER_MAGIC = b"FntF"
 GLYPHS_AT = 0x90
+LANG_FONT = 0x00039001
 LANGUAGES = ("ENGLISH", "FRENCH", "GERMAN", "ITALIAN", "SPANISH", "DUTCH", "SWEDISH", "DANISH", "KOREAN", "CHINESE",
              "JAPANESE", "THAI", "POLISH", "FINNISH")
 
@@ -118,6 +119,9 @@ def parse_font(data):
                    "glyph count field": struct.unpack_from("<H", data, start + 0x0A)[0],
                    "+0x0E": struct.unpack_from("<H", data, start + 0x0E)[0], "size": size}
 
+    no_kerning = kern_off == 0          # Undercover's FONT_NFS_TACH_NUMBERS and FONT_APT_AQUARIUS_MEDIUM48
+    if no_kerning:
+        kern_off = GLYPHS_AT + (font.header["glyph count field"] - 1) * 16
     if kern_off < GLYPHS_AT or start + kern_off > len(data):
         raise FontError("kerning table offset is outside the block")
     count = (kern_off - GLYPHS_AT) // 16
@@ -127,6 +131,14 @@ def parse_font(data):
         record = data[start + GLYPHS_AT + i * 16:start + GLYPHS_AT + i * 16 + 16]
         glyph = Glyph(record)
         font.glyphs[glyph.code] = glyph
+    # Most fonts measure the y offset from the top of the line. FONT_APT_AQUARIUS_MEDIUM48 measures it from the
+    # baseline (A: -32, 33 high), which would put the text above its line. Seen in the data, not in the game's code.
+    ascent = data[start + 0x12]
+    if font.glyphs and min(g.y_offset for g in font.glyphs.values()) < -ascent / 2:
+        for glyph in font.glyphs.values():
+            glyph.y_offset += ascent
+    if no_kerning:
+        return font
 
     table = start + kern_off
     pairs = struct.unpack_from("<I", data, table)[0]
@@ -169,7 +181,10 @@ def scan_files(paths):
             continue
         for ref in refs:
             try:
-                font = parse_font(fng_bun.read_block(ref))
+                data = fng_bun.read_block(ref)
+                if ref.id == LANG_FONT and HEADER_MAGIC not in data and HEADER_MAGIC.upper() not in data:
+                    continue            # Undercover's language files have this block without a font in it
+                font = parse_font(data)
             except (FontError, struct.error) as e:
                 index.problems.append(f"{ref.path.rsplit('/', 1)[-1].rsplit(chr(92), 1)[-1]} @0x{ref.offset:X}: {e}")
                 continue

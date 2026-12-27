@@ -1,6 +1,7 @@
 """Tests for the resolution scale of FNG/fng_render.py and the size table of FNG/fng_player.py (no game files).
 Run: python tests/test_fng_render.py   (the player part needs tkinter and is skipped without it)"""
 import os
+import struct
 import sys
 import unittest
 from types import SimpleNamespace
@@ -8,7 +9,10 @@ from types import SimpleNamespace
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 for sub in ("FNG", "common"):
     sys.path.insert(0, os.path.join(ROOT, sub))
+import fng_font  # noqa: E402
 import fng_render as R  # noqa: E402
+import fng_tpk  # noqa: E402
+from PIL import Image  # noqa: E402
 
 
 def obj(guid, pos, size, kind=R.TYPE_SIMPLE, parent=None, color=(255, 255, 255, 255)):
@@ -91,6 +95,94 @@ class PlayerSizes(unittest.TestCase):
                 self.assertLessEqual(abs(w / h - ratio), 0.002)
         self.assertEqual(P.OUTPUT_SIZES[("16:9", "720p")], (1280, 720))
         self.assertEqual(P.OUTPUT_SIZES[("16:9", "1080p")], (1920, 1080))
+
+
+class GameLines(unittest.TestCase):
+    def test_undercover_is_laid_out_for_720_lines(self):
+        class Undercover(R.Resolver):
+            def lines(self):
+                return R.LOGICAL_HEIGHT_UNDERCOVER
+        s = scene(obj(1, (0, 0, 0), (100, 100, 1)))
+        big = area(s.render(1280, 720))
+        s.resolver = Undercover()
+        s._frame_key = None
+        self.assertAlmostEqual(big / area(s.render(1280, 720)), 2.25, delta=0.06)
+
+
+def font_block(glyphs, kerning, ascent=20):
+    """A font block: glyphs = [(code, height, y offset)], kerning = [(first, second, value)] or None for no table."""
+    head = bytearray(0x90)
+    head[:4] = b"FntF"
+    end = 0x90 + 16 * len(glyphs)
+    struct.pack_into("<HHBBBB", head, 0x0A, len(glyphs) + 1, 5, 0, 0, 0, 0)
+    head[0x12], head[0x13] = ascent, 5
+    struct.pack_into("<II", head, 0x18, 0 if kerning is None else end, 0)
+    struct.pack_into("<I", head, 0x24, ascent + 5)
+    data = bytearray(0x200)
+    data[4:8] = b"FONT"
+    data += head
+    for code, height, y in glyphs:
+        data += struct.pack("<HBBHH4bHh", code, 8, height, 1, 1, 0, 0, y, 0, 0, 9)
+    if kerning is not None:
+        data += struct.pack("<I3x", len(kerning))
+        for first, second, value in kerning:
+            data += struct.pack("<BBBb", first, second, 0, value)
+    return bytes(data) + bytes(32)
+
+
+class Fonts(unittest.TestCase):
+    def test_a_font_without_a_kerning_table(self):
+        font = fng_font.parse_font(font_block([(65, 15, 0), (66, 15, 2)], None))
+        self.assertEqual(sorted(font.glyphs), [65, 66])
+        self.assertEqual(font.kerning, {})
+        self.assertEqual(font.warnings, [])
+
+    def test_offsets_from_the_line_top_stay(self):
+        font = fng_font.parse_font(font_block([(65, 15, -1), (66, 15, 2)], []))
+        self.assertEqual([font.glyphs[c].y_offset for c in (65, 66)], [-1, 2])
+
+    def test_offsets_from_the_baseline_are_moved_to_the_line_top(self):
+        font = fng_font.parse_font(font_block([(65, 20, -19), (46, 3, -2)], None))
+        self.assertEqual([font.glyphs[c].y_offset for c in (65, 46)], [1, 18])
+
+
+class OutsideTheTexture(unittest.TestCase):
+    """The header of a texture says whether it repeats or holds its edge."""
+    def setUp(self):
+        self.img = Image.new("RGBA", (2, 1))
+        self.img.putdata([(10, 0, 0, 255), (20, 0, 0, 255)])
+
+    def reds(self, repeat):
+        if repeat is not None:
+            self.img.info["repeat"] = repeat
+        out, _uv = R.tile_mask(self.img, [(-1, 0), (3, 0), (3, 0.5), (-1, 0.5)])
+        return [out.getpixel((x, 0))[0] for x in range(out.width)]
+
+    def test_repeats(self):
+        for repeat in (None, 1, 3):
+            self.assertEqual(self.reds(repeat), [10, 20] * 3)
+
+    def test_holds_the_edge(self):
+        for repeat in (0, 2):
+            self.assertEqual(self.reds(repeat), [10, 10, 10, 20, 20, 20])
+
+    def test_each_direction_on_its_own(self):
+        img = Image.new("RGBA", (1, 2))
+        img.putdata([(1, 0, 0, 255), (2, 0, 0, 255)])
+        img.info["repeat"] = 1
+        out, uv0, uv1 = R.tile_image(img, (0.0, -1.0), (1.0, 2.0))
+        self.assertEqual([out.getpixel((0, y))[0] for y in range(6)], [1, 1, 1, 2, 2, 2])
+        self.assertEqual((uv0, uv1), ((0.0, 0.0), (1.0, 1.0)))
+
+    def test_the_header_byte_reaches_the_picture(self):
+        buf = bytearray(0x5A)
+        struct.pack_into("<iiii", buf, 0x14, 0, 0, 4, 0)
+        struct.pack_into("<HH", buf, 0x28, 1, 1)
+        buf[0x2E], buf[0x33] = 32, 3
+        tex = fng_tpk.TpkTexture()
+        fng_tpk._header_fields(buf, 0, tex)
+        tex.data = bytes(4)
+        self.assertEqual(fng_tpk.decode(tex).info["repeat"], 3)
 
 
 if __name__ == "__main__":

@@ -164,4 +164,64 @@ if data is not None and data.language is not None and data.tree_groups:
 else:
     print("SKIP menu tree checks: no language tables in the data folder")
 
+# PaintMenu: the regions and the paint types of a region (fixed lists of nfs.exe)
+paint = apt_engine.Engine(os.path.join(os.path.dirname(os.path.abspath(__file__)), "game_stuff", "apt_engine_map.json"))
+slots = paint.paint_slots([])
+check("PaintMenu lists 8 regions, All Regions first", slots["length"] == 8 and slots["0"]["text"] == "~CUST_PAINT_ALL_REGIONS" and slots["7"]["id"] == 7)
+paint.paint_select([0.0])
+check("selecting All Regions writes the paint type and hides the sample button", paint.calls == [("SetGroupText", ["~CUST_PAINT_GROUP_GLOSS"]), ("HideSampleCallout", [])])
+for _ in range(6):
+    paint.paint_cycle([])
+check("the seventh body paint type is Pearl, then Gloss again", paint.calls[-1][1] == ["~CUST_PAINT_GROUP_PEARL"] and (paint.paint_cycle([]), paint.calls[-1][1])[1] == ["~CUST_PAINT_GROUP_GLOSS"])
+for _ in range(5):
+    paint.paint_cycle([])
+paint.paint_select([4.0])
+check("a wheel has 3 paint types: a type past the end becomes the first", paint.calls[-2] == ("SetGroupText", ["~CUST_PAINT_GROUP_CHROME"]))
+paint.paint_select([1.0])
+check("the body shows the sample button", paint.calls[-1] == ("ShowSampleCallout", []))
+
+# the smaller screens and the UI sounds; without game data the texts are the hashes, the shapes are the same
+eng = apt_engine.Engine(os.path.join(os.path.dirname(os.path.abspath(__file__)), "game_stuff", "apt_engine_map.json"))
+call = lambda o, m, *a: eng.providers[(o, m)](list(a))
+grid = call("cmdChallenge", "GetDataGrid")
+check("10 challenge series of 6 events, ids E800 + series + 10 * level", grid["NumElements"] == 10 and grid["Data"]["3"]["ID2"] == apt_data.bstring_hash("E823") and grid["Data"]["9"]["ImageHash"] == 0xE040DDA7)
+check("the game puts both halves of the picture beside the challenge panel", [s for s in eng.sets if s[0].startswith("mGirl.")] == [("mGirl.mImageTop", "TextureHash", 0x29C51204), ("mGirl.mImageBottom", "TextureHash", 0x6F8CC986)])
+eng.options["option"] = 13
+data13 = call("cmdOptions", "GetData")["Data"]
+check("the camera option is a toggle of 4", data13["Type"] == 0 and data13["ToggleData"]["length"] == 4 and data13["ToggleData"]["3"]["ID"] == 3)
+eng.options["option"] = 3
+check("moving a slider is answered with its percentage and kept", call("cmdOptions", "ValueChanged", 40.0) == {"PercentageLabel": "40%"} and call("cmdOptions", "GetData")["Data"]["Selected"] == 40)
+check("every option of the menu has data", all(apt_engine.OPTION_CHOICES.get(n) or apt_engine.OPTION_SLIDERS.get(n) for n in apt_engine.OPTION_ITEMS.values()))
+rows = call("cmdPCControllerConfig", "UpdateControllerConfigScreen")["RowsData"]
+check("the controls list starts with the accelerator, second key W, and counts itself", rows["0"]["Text"] == "~GAME_ACTION_GAS" and rows["0"]["Secondary"] == "^W" and rows["length"] == len(rows) - 1 == 25)
+check("the calibration has three pages of texts", all(set(call("cmdVideoCalibration", "Step%dScreenData" % n)) == {"Label", "LabelA", "LabelB", "LabelC"} for n in (1, 2, 3)) and "Step3ScreenData" in eng.members["cmdVideoCalibration"])
+
+
+class Sounds:
+    """An attrib dump with two sound sets, the second one the child of the first, and the common list."""
+    entry = staticmethod(lambda name, n: {"fe_message": "0x%08X" % apt_data.bstring_hash(name), "sound_trigger": n})
+
+    def name(self, key):
+        return key
+
+    def raw(self, _cls):
+        e = self.entry
+        return [{"name": "default_sounds", "hash": "a", "parent_hash": None, "values": {"up": e("SOUND_UP", 5), "ok": e("SOUND_ACCEPT", 6), "back": e("SOUND_BACK", 0)}},
+                {"name": "paint", "hash": "b", "parent_hash": "a", "values": {"ok": e("SOUND_ACCEPT", 9)}},
+                {"name": "common", "hash": "c", "parent_hash": None, "values": {"list": {"items": [e("SOUND_OTHER", 7), e("SOUND_BACK", 8)]}}}]
+
+
+eng.attrib, heard = Sounds(), []
+eng.on_sound = heard.append
+check("a sound is looked up in the set of the screen, then in the common list", [eng.sound_trigger(n) for n in ("SOUND_UP", "SOUND_ACCEPT", "SOUND_OTHER", "SOUND_NONE")] == [5, 6, 7, 0])
+check("a set that says silence is not overruled by the common list", eng.sound_trigger("SOUND_BACK") == 0)
+paint_id = next(i for i, n in eng.screens.items() if n == "PaintMenu") if eng.screens else None
+if paint_id is not None:
+    eng.post_message({"message": "PUSH", "screenId": paint_id, "level": 10})
+    check("a pushed screen brings its own set, the rest comes from the parent", [eng.sound_trigger(n) for n in ("SOUND_UP", "SOUND_ACCEPT")] == [5, 9])
+    eng.post_message({"message": "POP", "level": 10})
+    check("back from it the default set counts again", eng.sound_trigger("SOUND_ACCEPT") == 6)
+call("CmdAudio", "PlaySound", "SOUND_UP"), call("CmdAudio", "PlaySound", "SOUND_BACK"), call("CmdAudio", "PlaySound")
+check("PlaySound tells the viewer the trigger, silence it does not", heard == [5])
+
 sys.exit(0 if ok else 1)

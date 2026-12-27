@@ -19,7 +19,7 @@ class NoResources:
     def image(self, movie, i):
         return {"status": "missing", "png": "", "texture": "", "image": None, "pack": "", "note": ""}
 
-    def font_for(self, name):
+    def font_for(self, name, height=0):
         return None, None
 
 
